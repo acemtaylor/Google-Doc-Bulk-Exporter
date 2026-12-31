@@ -11,11 +11,48 @@ from pydrive2.files import ApiRequestError
 
 FOLDER_LINK = "PASTE_YOUR_FOLDER_LINK_HERE"
 
+# Paste these from your Google Cloud OAuth Desktop app credentials.
+CLIENT_ID = "PASTE_YOUR_CLIENT_ID_HERE"
+CLIENT_SECRET = "PASTE_YOUR_CLIENT_SECRET_HERE"
+
+TOKEN_FILE = "pydrive_token.json"
+
 FOLDER = "application/vnd.google-apps.folder"
 SHORTCUT = "application/vnd.google-apps.shortcut"
 GDOC = "application/vnd.google-apps.document"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 RETRIES = 5
+
+
+def create_drive():
+    settings = {
+        "client_config_backend": "settings",
+        "client_config": {
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+        },
+        "oauth_scope": ["https://www.googleapis.com/auth/drive.readonly"],
+        "save_credentials": True,
+        "save_credentials_backend": "file",
+        "save_credentials_file": TOKEN_FILE,
+        "get_refresh_token": True,
+    }
+
+    gauth = GoogleAuth(settings=settings)
+
+    # Reuse a saved login when available; otherwise start browser sign-in.
+    if os.path.exists(TOKEN_FILE):
+        gauth.LoadCredentialsFile(TOKEN_FILE)
+
+    if gauth.credentials is None:
+        gauth.LocalWebserverAuth()
+    elif gauth.access_token_expired:
+        gauth.Refresh()
+    else:
+        gauth.Authorize()
+
+    gauth.SaveCredentialsFile(TOKEN_FILE)
+    return GoogleDrive(gauth)
 
 
 def with_retry(call):
@@ -107,6 +144,7 @@ class Exporter:
 
         for file_id, relative_path in self.docs(folder_id):
             target = os.path.join(self.out, relative_path)
+
             try:
                 self.export_to(file_id, target)
                 exported += 1
@@ -137,11 +175,13 @@ def main():
             "or by setting FOLDER_LINK in the script."
         )
 
-    # Authenticate through the local browser sign-in flow.
-    gauth = GoogleAuth()
-    gauth.LocalWebserverAuth()
-    drive = GoogleDrive(gauth)
+    if (
+        CLIENT_ID == "PASTE_YOUR_CLIENT_ID_HERE"
+        or CLIENT_SECRET == "PASTE_YOUR_CLIENT_SECRET_HERE"
+    ):
+        sys.exit("Set CLIENT_ID and CLIENT_SECRET near the top of the script.")
 
+    drive = create_drive()
     folder = drive.CreateFile({"id": folder_id_from(args.folder)})
 
     try:
