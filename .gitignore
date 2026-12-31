@@ -1,0 +1,22 @@
+# Private settings and Google sign-in files
+.env
+.env.*
+!.env.example
+credentials.json
+client_secret*.json
+token.json
+pydrive_token.json
+
+# Exported documents
+docx_export/
+*.docx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# System files
+.DS_Store
+Thumbs.db

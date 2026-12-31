@@ -11,14 +11,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
+from dotenv import load_dotenv
 
-
-# Paste the OAuth client ID for your Google Cloud Desktop app here.
-# This is not a client secret.
-CLIENT_ID = "506499428548-upi0af6ifhpci65g70u8vp3po7f8g63o.apps.googleusercontent.com"
-
-FOLDER_LINK = "PASTE_YOUR_FOLDER_LINK_HERE"
+# Settings come from the .env file next to this script (see .env.example).
+load_dotenv()
+CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+FOLDER_LINK = os.environ.get("DRIVE_FOLDER_LINK", "").strip()
 OUTPUT_FOLDER = "docx_export"
+
+# Read-only access to Drive. The narrower drive.file permission can't see the
+# files inside a folder, so it would always export 0 docs.
+SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 CALLBACK_HOST = "127.0.0.1"
 CALLBACK_PORT = 8765
@@ -39,11 +44,15 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
     result = {}
 
     def do_GET(self):
-        OAuthCallbackHandler.result = {
+        result = {
             key: values[0]
             for key, values in parse_qs(urlparse(self.path).query).items()
-            if values
         }
+        if "code" not in result and "error" not in result:
+            # Not Google's reply (browsers also ask for /favicon.ico): ignore it.
+            self.send_error(404)
+            return
+        OAuthCallbackHandler.result = result
 
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -52,7 +61,7 @@ class OAuthCallbackHandler(BaseHTTPRequestHandler):
         if "error" in OAuthCallbackHandler.result:
             message = "Google authorization was cancelled or failed."
         else:
-            message = "Folder selected. You can close this browser tab."
+            message = "Signed in. You can close this browser tab."
 
         self.wfile.write(
             f"<html><body>{message}</body></html>".encode("utf-8")
@@ -67,7 +76,28 @@ def base64url_no_padding(data):
     return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
 
 
-def pick_folder_and_get_token():
+def folder_id_from(text):
+    match = re.search(r"/folders/([\w-]+)", text) or re.search(
+        r"[?&]id=([\w-]+)", text
+    )
+    return match.group(1) if match else text.strip()
+
+
+def request_token(data):
+    response = requests.post(
+        TOKEN_URL,
+        data={
+            "client_id": CLIENT_ID,
+            "client_secret": CLIENT_SECRET,
+            **data,
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def sign_in():
     redirect_uri = (
         f"http://{CALLBACK_HOST}:{CALLBACK_PORT}{CALLBACK_PATH}"
     )
@@ -83,14 +113,12 @@ def pick_folder_and_get_token():
         "client_id": CLIENT_ID,
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": "https://www.googleapis.com/auth/drive.file",
+        "scope": SCOPE,
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
+        "access_type": "offline",
         "prompt": "consent",
-        "trigger_onepick": "true",
-        "allow_folder_selection": "true",
-        "mimetypes": FOLDER_MIME,
     }
     auth_url = (
         "https://accounts.google.com/o/oauth2/v2/auth?"
@@ -99,13 +127,16 @@ def pick_folder_and_get_token():
 
     OAuthCallbackHandler.result = {}
     server = HTTPServer((CALLBACK_HOST, CALLBACK_PORT), OAuthCallbackHandler)
-    server.timeout = 300
+    server.timeout = 5
+    deadline = time.monotonic() + 300
 
-    print("Opening Google sign-in and folder picker in your browser...")
+    print("Opening Google sign-in in your browser...")
+    print(f"If it doesn't open, go to:\n{auth_url}\n")
     webbrowser.open(auth_url)
 
     try:
-        server.handle_request()
+        while not OAuthCallbackHandler.result and time.monotonic() < deadline:
+            server.handle_request()
     finally:
         server.server_close()
 
@@ -120,70 +151,72 @@ def pick_folder_and_get_token():
         raise RuntimeError("OAuth state did not match; stopping for safety.")
 
     auth_code = result.get("code")
-    picked_ids = result.get("picked_file_ids", "")
     if not auth_code:
         raise RuntimeError("Google did not return an authorization code.")
-    if not picked_ids:
-        raise RuntimeError("No folder was selected.")
 
-    folder_id = picked_ids.split(",")[0]
-
-    token_response = requests.post(
-        "https://oauth2.googleapis.com/token",
-        data={
-            "client_id": CLIENT_ID,
-            "code": auth_code,
-            "code_verifier": code_verifier,
-            "grant_type": "authorization_code",
-            "redirect_uri": redirect_uri,
-        },
-        timeout=30,
-    )
-    token_response.raise_for_status()
-
-    access_token = token_response.json().get("access_token")
-    if not access_token:
-        raise RuntimeError("Google did not return an access token.")
-
-    return folder_id, access_token
+    return request_token({
+        "code": auth_code,
+        "code_verifier": code_verifier,
+        "grant_type": "authorization_code",
+        "redirect_uri": redirect_uri,
+    })
 
 
-def api_request(method, url, access_token, **kwargs):
-    headers = kwargs.pop("headers", {})
-    headers["Authorization"] = f"Bearer {access_token}"
-
-    for attempt in range(RETRIES):
-        response = requests.request(
-            method,
-            url,
-            headers=headers,
-            timeout=60,
-            **kwargs,
-        )
-
-        if response.status_code not in (429, 500, 502, 503, 504):
-            response.raise_for_status()
-            return response
-
-        if attempt == RETRIES - 1:
-            response.raise_for_status()
-
-        time.sleep(2 ** attempt)
-
-    raise RuntimeError("Request failed after retries.")
+def is_temporary(response):
+    if response.status_code == 403:
+        return "ratelimitexceeded" in response.text.lower()
+    return response.status_code in (429, 500, 502, 503, 504)
 
 
-def get_metadata(file_id, access_token):
+def api_request(method, url, token, **kwargs):
+    refreshed = False
+    attempt = 0
+
+    while True:
+        attempt += 1
+        try:
+            response = requests.request(
+                method,
+                url,
+                headers={"Authorization": f"Bearer {token['access_token']}"},
+                timeout=60,
+                **kwargs,
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt >= RETRIES:
+                raise
+        else:
+            # Access tokens last about an hour, so long exports need a new one.
+            if (
+                response.status_code == 401
+                and not refreshed
+                and token.get("refresh_token")
+            ):
+                token.update(request_token({
+                    "grant_type": "refresh_token",
+                    "refresh_token": token["refresh_token"],
+                }))
+                refreshed = True
+                continue
+
+            if not is_temporary(response) or attempt >= RETRIES:
+                response.raise_for_status()
+                return response
+
+        time.sleep(2 ** (attempt - 1))
+
+
+def get_metadata(file_id, token, fields="id,name,mimeType"):
     response = api_request(
         "GET",
         f"https://www.googleapis.com/drive/v3/files/{file_id}",
-        access_token,
-        params={"fields": "id,name,mimeType"},
+        token,
+        params={"fields": fields, "supportsAllDrives": "true"},
     )
     return response.json()
 
 
-def list_children(folder_id, access_token):
+def list_children(folder_id, token):
     query = (
         f"'{folder_id}' in parents and trashed = false and "
         f"(mimeType = '{FOLDER_MIME}' or "
@@ -210,7 +243,7 @@ def list_children(folder_id, access_token):
         response = api_request(
             "GET",
             "https://www.googleapis.com/drive/v3/files",
-            access_token,
+            token,
             params=params,
         ).json()
 
@@ -233,20 +266,29 @@ def make_unique_path(folder, name, extension, file_id, used):
     return path
 
 
-def export_doc(file_id, target, access_token):
-    response = api_request(
-        "GET",
-        f"https://www.googleapis.com/drive/v3/files/{file_id}/export",
-        access_token,
-        params={"mimeType": DOCX_MIME},
-    )
+def export_doc(file_id, target, token):
+    try:
+        response = api_request(
+            "GET",
+            f"https://www.googleapis.com/drive/v3/files/{file_id}/export",
+            token,
+            params={"mimeType": DOCX_MIME},
+        )
+    except requests.HTTPError as err:
+        if "exportSizeLimitExceeded" not in err.response.text:
+            raise
+        # The export API stops at 10 MB; the doc's own export link doesn't.
+        links = get_metadata(file_id, token, "exportLinks")
+        response = api_request(
+            "GET", links["exportLinks"][DOCX_MIME], token
+        )
 
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "wb") as output:
         output.write(response.content)
 
 
-def export_folder(folder_id, access_token, output_root):
+def export_folder(folder_id, token, output_root):
     used_paths = set()
     exported = 0
     failed = []
@@ -254,7 +296,7 @@ def export_folder(folder_id, access_token, output_root):
     def walk(current_folder_id, relative_folder=""):
         nonlocal exported
 
-        for item in list_children(current_folder_id, access_token):
+        for item in list_children(current_folder_id, token):
             name = safe_name(item.get("name", "untitled"))
             mime = item.get("mimeType")
             file_id = item["id"]
@@ -271,7 +313,7 @@ def export_folder(folder_id, access_token, output_root):
                 )
                 target = os.path.join(output_root, relative_path)
                 try:
-                    export_doc(file_id, target, access_token)
+                    export_doc(file_id, target, token)
                     exported += 1
                     print(f"[exported] {relative_path}")
                 except Exception as err:
@@ -290,7 +332,7 @@ def export_folder(folder_id, access_token, output_root):
                     )
                     target = os.path.join(output_root, relative_path)
                     try:
-                        export_doc(target_id, target, access_token)
+                        export_doc(target_id, target, token)
                         exported += 1
                         print(f"[exported] {relative_path}")
                     except Exception as err:
@@ -303,7 +345,7 @@ def export_folder(folder_id, access_token, output_root):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Choose a Drive folder and export its Google Docs as DOCX."
+        description="Export the Google Docs in a Drive folder as DOCX."
     )
     parser.add_argument(
         "--out",
@@ -312,15 +354,22 @@ def main():
     )
     args = parser.parse_args()
 
-    if CLIENT_ID == "PASTE_YOUR_DESKTOP_APP_CLIENT_ID_HERE":
-        sys.exit("Set CLIENT_ID near the top of the script.")
+    settings = {
+        "GOOGLE_OAUTH_CLIENT_ID": CLIENT_ID,
+        "GOOGLE_OAUTH_CLIENT_SECRET": CLIENT_SECRET,
+        "DRIVE_FOLDER_LINK": FOLDER_LINK,
+    }
+    missing = [name for name, value in settings.items() if not value]
+    if missing:
+        sys.exit("Fill these in in your .env file first: " + ", ".join(missing))
 
     try:
-        folder_id, access_token = pick_folder_and_get_token()
-        folder = get_metadata(folder_id, access_token)
+        folder_id = folder_id_from(FOLDER_LINK)
+        token = sign_in()
+        folder = get_metadata(folder_id, token)
 
         if folder.get("mimeType") != FOLDER_MIME:
-            sys.exit("The selected item is not a folder.")
+            sys.exit("FOLDER_LINK does not point to a folder.")
 
         print(
             f"Exporting Docs from '{folder.get('name', 'selected folder')}' "
@@ -328,7 +377,7 @@ def main():
         )
 
         exported, failed = export_folder(
-            folder_id, access_token, args.out
+            folder_id, token, args.out
         )
         print(f"\nDone: {exported} exported, {len(failed)} failed.")
 
