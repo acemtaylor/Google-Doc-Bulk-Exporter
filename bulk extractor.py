@@ -15,7 +15,7 @@ import requests
 
 # Paste the OAuth client ID for your Google Cloud Desktop app here.
 # This is not a client secret.
-CLIENT_ID = "PASTE_YOUR_DESKTOP_APP_CLIENT_ID_HERE"
+CLIENT_ID = "506499428548-upi0af6ifhpci65g70u8vp3po7f8g63o.apps.googleusercontent.com"
 
 FOLDER_LINK = "PASTE_YOUR_FOLDER_LINK_HERE"
 OUTPUT_FOLDER = "docx_export"
